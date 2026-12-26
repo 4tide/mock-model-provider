@@ -10,6 +10,7 @@ An independent OpenAI-compatible mock model API for local application integratio
 - Non-streaming responses and simulated Server-Sent Events (`stream: true`).
 - Automatic, manual, fixed-error, and tool-call response modes.
 - Optional filler-text output (Lorem Ipsum or Chinese random filler) with configurable length and streaming output speed.
+- Optional reasoning/thinking output (`reasoning_content` and `reasoning`), including streaming reasoning deltas before the answer.
 - Standard OpenAI `tool_calls`, including streaming tool calls and follow-up responses after a tool result.
 - Request queue with full message inspection and response controls.
 - Light and dark dashboard themes.
@@ -70,6 +71,18 @@ In the dashboard, enable **Placeholder text** and choose **Lorem Ipsum** or **Ch
 **Streaming output speed** controls SSE pacing in characters per second for text responses (automatic, manual, and tool follow-up text). `0` means unlimited and preserves the original immediate chunking. While a paced stream is in progress, the request card shows a streaming status, then switches to completed (or cancelled if the client disconnects).
 
 The same settings are available through `POST /api/settings` using `filler_enabled` (boolean), `filler_type` (`lorem` or `chinese`), `filler_length` (1-20000), and `output_speed` (0-5000 characters per second).
+
+## Thinking / Reasoning Output
+
+Enable **Reasoning** in the dashboard and edit the thinking text to simulate a reasoning model such as `mock-reasoner`. When enabled:
+
+- Non-streaming responses add `reasoning_content` and `reasoning` to the assistant message before the final `content`.
+- Streaming responses send `delta.reasoning_content` / `delta.reasoning` chunks before the `delta.content` chunks, followed by the normal finish chunk.
+- Tool-call responses include reasoning in the assistant turn, including streaming tool calls.
+- `usage.completion_tokens_details.reasoning_tokens` reports the estimated reasoning tokens.
+- The configured **Streaming output speed** also paces reasoning chunks, and the dashboard displays reasoning in the request card and detail view.
+
+The corresponding `POST /api/settings` fields are `thinking_enabled` (boolean) and `thinking_text` (string, up to 8000 characters). Reasoning is off by default.
 
 Each request in the queue can be opened to inspect the full conversation, model tool calls, arguments, and client-declared tools. The dashboard can also copy a `role: "tool"` message or simulate a tool result for the next turn. These actions only construct and send mock API messages; they do not operate Android devices or modify workspace files.
 

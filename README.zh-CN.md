@@ -23,6 +23,7 @@ python -m venv .venv
 - 支持：`GET /v1/models`、`POST /v1/chat/completions`（非流式和 `stream: true` SSE）
 - 支持标准 OpenAI `tool_calls`：自动工具调用、流式工具调用、工具结果回传后的最终回复
 - 支持输出无意义假文（Lorem Ipsum 拉丁假文或中文乱数假文），可配置长度和流式输出速度
+- 支持输出思考过程（`reasoning_content` / `reasoning`），流式响应会先发送思考增量再发送正文
 
 Android 模拟器访问宿主机服务时，通常使用 `http://10.0.2.2:8000/v1`。真机可让服务监听局域网地址：PowerShell 设置 `$env:MOCK_HOST = "0.0.0.0"` 后再启动，并使用电脑的局域网 IP。只在可信测试网络中开放。
 
@@ -42,6 +43,18 @@ Android 模拟器访问宿主机服务时，通常使用 `http://10.0.2.2:8000/v
 **流式输出速度** 按字符/秒控制文本类流式响应（自动回复、手动下发、工具结果后的最终回复）的 SSE 发送节奏。设置为 `0` 表示不限速，与原来的即时分片行为一致。限速流式输出期间，请求卡片会显示“流式输出中”，发送完成后变为“已完成”；客户端中途断开则标记为“已中断”。
 
 同样的配置也可通过 `POST /api/settings` 传入：`filler_enabled`（布尔值）、`filler_type`（`lorem` 或 `chinese`）、`filler_length`（1-20000）、`output_speed`（0-5000 字符/秒）。
+
+## 思考过程输出
+
+在控制台开启 **思考过程** 并编辑思考文本，可以模拟 `mock-reasoner` 等推理模型的回复。开启后：
+
+- 非流式响应会在 assistant 消息中添加 `reasoning_content` 和 `reasoning`，然后返回正文 `content`。
+- 流式响应会先发送 `delta.reasoning_content` / `delta.reasoning` 增量，再发送 `delta.content` 正文增量。
+- 工具调用模式也会在 assistant 消息中返回思考内容，包括流式工具调用。
+- `usage.completion_tokens_details.reasoning_tokens` 会估算思考内容的 token 数。
+- **流式输出速度** 同样作用于思考内容的发送节奏；控制台的请求卡片和详情页会展示思考内容。
+
+对应的 `POST /api/settings` 字段为 `thinking_enabled`（布尔值）和 `thinking_text`（字符串，最长 8000 字符）。思考输出默认关闭。
 
 请求队列中的每一项都可以点击打开完整对话详情。详情会显示模型返回的工具调用、参数和客户端声明的工具；可以复制 `role: tool` 结果消息，或用“模拟执行并继续”验证下一轮回复。快捷示例参考 DSH Pocket 的 `pocket_screen_control`（读屏、截图、申请无障碍权限、点击、输入）、工作区 `glob`/`read`/`write`、`fetch` 和待办工具。示例只构造并下发模拟的 API 工具调用，不会直接操作 Android 设备或修改其文件。
 

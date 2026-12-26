@@ -19,9 +19,11 @@ from filler import generate_filler
 BASE_DIR = Path(__file__).resolve().parent
 API_KEY = os.environ.get("MOCK_API_KEY", "test-key")
 AUTO_DEFAULT_TEXT = "Mock response: request received. Change the response in the dashboard by switching to manual mode."
+DEFAULT_THINKING_TEXT = "Let me think through the request step by step.\n1. Understand the user's intent.\n2. Draft a concise mock answer."
 MANUAL_TIMEOUT_SECONDS = 180
 MAX_FILLER_LENGTH = 20000
 MAX_OUTPUT_SPEED = 5000
+MAX_THINKING_LENGTH = 8000
 FILLER_TYPES = ("lorem", "chinese")
 MODES = ("auto", "manual", "error", "tool_call")
 
@@ -40,6 +42,8 @@ state: dict[str, Any] = {
     "filler_type": "lorem",
     "filler_length": 240,
     "output_speed": 0,
+    "thinking_enabled": False,
+    "thinking_text": DEFAULT_THINKING_TEXT,
     "models": [
         {"id": "mock-chat", "object": "model", "created": int(time.time()), "owned_by": "mock-provider"},
         {"id": "mock-reasoner", "object": "model", "created": int(time.time()), "owned_by": "mock-provider"},
@@ -62,6 +66,19 @@ def openai_error(message: str, error_type: str = "invalid_request_error", code: 
     return jsonify({"error": {"message": message, "type": error_type, "param": None, "code": code}}), status
 
 
+def estimate_tokens(text: str) -> int:
+    """Cheap token estimate: CJK characters count as one token, other text as four chars per token."""
+    if not text:
+        return 0
+    cjk = sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
+    return max(1, cjk + (len(text) - cjk) // 4)
+
+
+def prompt_tokens_for(messages: list[dict[str, Any]]) -> int:
+    serialized = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+    return estimate_tokens(serialized)
+
+
 def record_request(payload: dict[str, Any]) -> dict[str, Any]:
     entry = {
         "id": f"req_{uuid.uuid4().hex[:12]}",
@@ -79,25 +96,41 @@ def record_request(payload: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
-def choices_for(text: str, model: str, prompt_tokens: int = 0) -> dict[str, Any]:
-    completion_tokens = max(1, len(text.split()))
+def reasoning_fields(thinking: str) -> dict[str, str]:
+    """Common compatibility fields for providers that expose reasoning text."""
+    if not thinking:
+        return {}
+    return {"reasoning_content": thinking, "reasoning": thinking}
+
+
+def choices_for(text: str, model: str, prompt_tokens: int = 0, thinking: str = "") -> dict[str, Any]:
+    thinking_tokens = estimate_tokens(thinking) if thinking else 0
+    completion_tokens = max(1, estimate_tokens(text) + thinking_tokens)
+    message: dict[str, Any] = {"role": "assistant", "content": text}
+    if thinking:
+        message.update(reasoning_fields(thinking))
+    usage: dict[str, Any] = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens}
+    if thinking:
+        usage["completion_tokens_details"] = {"reasoning_tokens": thinking_tokens}
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens},
+        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        "usage": usage,
     }
 
 
-def complete_request(entry: dict[str, Any], text: str) -> dict[str, Any]:
-    result = choices_for(text, entry["model"], len(json.dumps(entry["messages"], ensure_ascii=False)) // 4)
+def complete_request(entry: dict[str, Any], text: str, thinking: str = "") -> dict[str, Any]:
+    result = choices_for(text, entry["model"], prompt_tokens_for(entry["messages"]), thinking)
     with lock:
         entry["status"] = "completed"
         entry["response"] = text
         entry["response_kind"] = "text"
         entry["finished_at"] = now_iso()
+        if thinking:
+            entry["thinking"] = thinking
     return result
 
 
@@ -114,19 +147,28 @@ def requested_tool(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return configured_name, configured_arguments
 
 
-def tool_call_for(entry: dict[str, Any], name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+def tool_call_for(entry: dict[str, Any], name: str, arguments: dict[str, Any], thinking: str = "") -> dict[str, Any]:
     call = {
         "id": f"call_{uuid.uuid4().hex[:16]}",
         "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))},
     }
+    prompt_tokens = prompt_tokens_for(entry["messages"])
+    thinking_tokens = estimate_tokens(thinking) if thinking else 0
+    completion_tokens = 1 + thinking_tokens
+    message: dict[str, Any] = {"role": "assistant", "content": None, "tool_calls": [call]}
+    if thinking:
+        message.update(reasoning_fields(thinking))
+    usage: dict[str, Any] = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens}
+    if thinking:
+        usage["completion_tokens_details"] = {"reasoning_tokens": thinking_tokens}
     result = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": entry["model"],
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]}, "finish_reason": "tool_calls"}],
-        "usage": {"prompt_tokens": len(json.dumps(entry["messages"], ensure_ascii=False)) // 4, "completion_tokens": 1, "total_tokens": len(json.dumps(entry["messages"], ensure_ascii=False)) // 4 + 1},
+        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}],
+        "usage": usage,
     }
     with lock:
         entry["status"] = "tool_call"
@@ -134,6 +176,8 @@ def tool_call_for(entry: dict[str, Any], name: str, arguments: dict[str, Any]) -
         entry["response"] = json.dumps(call, ensure_ascii=False)
         entry["tool_call"] = call
         entry["finished_at"] = now_iso()
+        if thinking:
+            entry["thinking"] = thinking
     return result
 
 
@@ -176,13 +220,17 @@ def paced_chunks(text: str, speed: int):
                 time.sleep(remaining)
 
 
-def stream_response(entry: dict[str, Any], text: str, speed: int = 0):
+def stream_response(entry: dict[str, Any], text: str, speed: int = 0, thinking: str = ""):
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     model = entry["model"]
     first = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
     try:
         yield sse_event(first)
+        if thinking:
+            for piece in paced_chunks(thinking, speed):
+                chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": reasoning_fields(piece), "finish_reason": None}]}
+                yield sse_event(chunk)
         for piece in paced_chunks(text, speed):
             chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
             yield sse_event(chunk)
@@ -204,46 +252,71 @@ def stream_response(entry: dict[str, Any], text: str, speed: int = 0):
                     entry["finished_at"] = now_iso()
 
 
-def tool_stream_response(entry: dict[str, Any], name: str, arguments: dict[str, Any]):
+def tool_stream_response(entry: dict[str, Any], name: str, arguments: dict[str, Any], speed: int = 0, thinking: str = ""):
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     model = entry["model"]
     call_id = f"call_{uuid.uuid4().hex[:16]}"
     tool_header = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {"name": name, "arguments": ""}}]}, "finish_reason": None}]}
-    yield sse_event(tool_header)
-    argument_text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
-    for start in range(0, len(argument_text), 24):
-        piece = argument_text[start:start + 24]
-        chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": piece}}]}, "finish_reason": None}]}
-        yield sse_event(chunk)
-    if not argument_text:
-        chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ""}}]}, "finish_reason": None}]}
-        yield sse_event(chunk)
-    final = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
-    yield sse_event(final)
-    yield "data: [DONE]\n\n"
+    try:
+        if thinking:
+            yield sse_event({"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
+            for piece in paced_chunks(thinking, speed):
+                chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": reasoning_fields(piece), "finish_reason": None}]}
+                yield sse_event(chunk)
+            yield sse_event(tool_header)
+        else:
+            yield sse_event(tool_header)
+        argument_text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+        for start in range(0, len(argument_text), 24):
+            piece = argument_text[start:start + 24]
+            chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": piece}}]}, "finish_reason": None}]}
+            yield sse_event(chunk)
+        if not argument_text:
+            chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ""}}]}, "finish_reason": None}]}
+            yield sse_event(chunk)
+        final = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+        yield sse_event(final)
+        yield "data: [DONE]\n\n"
+    except GeneratorExit:
+        with lock:
+            if entry.get("status") == "streaming":
+                entry["status"] = "cancelled"
+                entry["error"] = "Client disconnected before the stream finished"
+                entry["finished_at"] = now_iso()
+        raise
+    else:
+        if entry.get("status") == "streaming":
+            with lock:
+                entry["status"] = "tool_call"
+                entry["finished_at"] = now_iso()
 
 
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
-def as_stream(entry: dict[str, Any], text: str, speed: int = 0):
+def as_stream(entry: dict[str, Any], text: str, speed: int = 0, thinking: str = ""):
     paced = speed > 0
     with lock:
         entry["status"] = "streaming" if paced else "completed"
         entry["response"] = text
         entry["response_kind"] = "text"
         entry["finished_at"] = None if paced else now_iso()
-    return Response(stream_response(entry, text, speed), mimetype="text/event-stream", headers=SSE_HEADERS)
+        if thinking:
+            entry["thinking"] = thinking
+    return Response(stream_response(entry, text, speed, thinking), mimetype="text/event-stream", headers=SSE_HEADERS)
 
 
-def as_tool_stream(entry: dict[str, Any], name: str, arguments: dict[str, Any]):
+def as_tool_stream(entry: dict[str, Any], name: str, arguments: dict[str, Any], speed: int = 0, thinking: str = ""):
+    paced = speed > 0 and bool(thinking)
     with lock:
-        entry["status"] = "tool_call"
+        entry["status"] = "streaming" if paced else "tool_call"
         entry["response_kind"] = "tool_call"
         entry["tool_call"] = {"type": "function", "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}
-        entry["finished_at"] = now_iso()
-    return Response(tool_stream_response(entry, name, arguments), mimetype="text/event-stream", headers=SSE_HEADERS)
+        entry["finished_at"] = None if paced else now_iso()
+        if thinking:
+            entry["thinking"] = thinking
+    return Response(tool_stream_response(entry, name, arguments, speed, thinking), mimetype="text/event-stream", headers=SSE_HEADERS)
 
 
 @app.get("/")
@@ -286,14 +359,15 @@ def chat_completions():
         filler_type = state["filler_type"]
         filler_length = state["filler_length"]
         output_speed = state["output_speed"]
+        thinking = state["thinking_text"] if state["thinking_enabled"] else ""
 
     if mode == "tool_call" and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool":
         if delay_ms > 0:
             time.sleep(delay_ms / 1000)
         final_text = final_tool_text(messages)
         if payload.get("stream") is True:
-            return as_stream(entry, final_text, output_speed)
-        return jsonify(complete_request(entry, final_text))
+            return as_stream(entry, final_text, output_speed, thinking)
+        return jsonify(complete_request(entry, final_text, thinking))
 
     if mode == "error":
         with lock:
@@ -307,8 +381,8 @@ def chat_completions():
             time.sleep(delay_ms / 1000)
         default_text = generate_filler(filler_type, filler_length) if filler_enabled else AUTO_DEFAULT_TEXT
         if payload.get("stream") is True:
-            return as_stream(entry, default_text, output_speed)
-        result = complete_request(entry, default_text)
+            return as_stream(entry, default_text, output_speed, thinking)
+        result = complete_request(entry, default_text, thinking)
         return jsonify(result)
 
     if mode == "tool_call":
@@ -316,8 +390,8 @@ def chat_completions():
             time.sleep(delay_ms / 1000)
         name, arguments = requested_tool(payload)
         if payload.get("stream") is True:
-            return as_tool_stream(entry, name, arguments)
-        return jsonify(tool_call_for(entry, name, arguments))
+            return as_tool_stream(entry, name, arguments, output_speed, thinking)
+        return jsonify(tool_call_for(entry, name, arguments, thinking))
 
     waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
     with lock:
@@ -340,11 +414,11 @@ def chat_completions():
         return openai_error(outcome["message"], "server_error", "manual_failure", outcome["status"])
     if outcome["kind"] == "tool_call":
         if payload.get("stream") is True:
-            return as_tool_stream(entry, outcome["name"], outcome["arguments"])
-        return jsonify(tool_call_for(entry, outcome["name"], outcome["arguments"]))
+            return as_tool_stream(entry, outcome["name"], outcome["arguments"], output_speed, thinking)
+        return jsonify(tool_call_for(entry, outcome["name"], outcome["arguments"], thinking))
     if payload.get("stream") is True:
-        return as_stream(entry, outcome["text"], output_speed)
-    return jsonify(complete_request(entry, outcome["text"]))
+        return as_stream(entry, outcome["text"], output_speed, thinking)
+    return jsonify(complete_request(entry, outcome["text"], thinking))
 
 
 @app.get("/api/state")
@@ -362,6 +436,8 @@ def api_state():
             "filler_type": state["filler_type"],
             "filler_length": state["filler_length"],
             "output_speed": state["output_speed"],
+            "thinking_enabled": state["thinking_enabled"],
+            "thinking_text": state["thinking_text"],
             "models": list(state["models"]),
             "requests": [dict(row) for row in state["requests"]],
             "pending_count": len(state["pending"]),
@@ -403,6 +479,8 @@ def api_settings():
             "filler_type": state["filler_type"],
             "filler_length": state["filler_length"],
             "output_speed": state["output_speed"],
+            "thinking_enabled": state["thinking_enabled"],
+            "thinking_text": state["thinking_text"],
         }
 
     mode = payload.get("mode")
@@ -448,6 +526,18 @@ def api_settings():
     if not 0 <= output_speed <= MAX_OUTPUT_SPEED:
         return jsonify({"error": f"output_speed must be between 0 and {MAX_OUTPUT_SPEED} characters per second"}), 400
 
+    thinking_enabled = current["thinking_enabled"]
+    if "thinking_enabled" in payload:
+        parsed = _parse_bool(payload["thinking_enabled"])
+        if parsed is None:
+            return jsonify({"error": "thinking_enabled must be a boolean"}), 400
+        thinking_enabled = parsed
+    thinking_text = current["thinking_text"]
+    if "thinking_text" in payload:
+        if not isinstance(payload["thinking_text"], str):
+            return jsonify({"error": "thinking_text must be a string"}), 400
+        thinking_text = payload["thinking_text"][:MAX_THINKING_LENGTH]
+
     with lock:
         if mode is not None:
             state["mode"] = mode
@@ -463,6 +553,8 @@ def api_settings():
         state["filler_type"] = filler_type
         state["filler_length"] = filler_length
         state["output_speed"] = output_speed
+        state["thinking_enabled"] = thinking_enabled
+        state["thinking_text"] = thinking_text
         return jsonify({
             "ok": True,
             "mode": state["mode"],
@@ -472,6 +564,8 @@ def api_settings():
             "filler_type": state["filler_type"],
             "filler_length": state["filler_length"],
             "output_speed": state["output_speed"],
+            "thinking_enabled": state["thinking_enabled"],
+            "thinking_text": state["thinking_text"],
         })
 
 
@@ -535,7 +629,9 @@ def api_simulate_tool_result():
     ]
     entry = record_request(continuation)
     text = final_tool_text(continuation["messages"])
-    return jsonify(complete_request(entry, text))
+    with lock:
+        thinking = state["thinking_text"] if state["thinking_enabled"] else ""
+    return jsonify(complete_request(entry, text, thinking))
 
 
 @app.post("/api/requests/<request_id>/fail")

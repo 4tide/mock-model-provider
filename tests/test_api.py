@@ -22,6 +22,8 @@ class MockProviderTests(unittest.TestCase):
             service.state["filler_type"] = "lorem"
             service.state["filler_length"] = 240
             service.state["output_speed"] = 0
+            service.state["thinking_enabled"] = False
+            service.state["thinking_text"] = service.DEFAULT_THINKING_TEXT
             service.state["requests"].clear()
             service.state["pending"].clear()
         self.client = service.app.test_client()
@@ -237,6 +239,95 @@ class MockProviderTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.15)
         state = self.client.get("/api/state").json
         self.assertEqual(state["requests"][0]["status"], "completed")
+
+    def test_thinking_content_in_non_stream_and_state(self):
+        thinking = "第一步：理解问题。\n第二步：给出回复。"
+        saved = self.client.post("/api/settings", json={
+            "mode": "auto",
+            "delay_ms": 0,
+            "thinking_enabled": True,
+            "thinking_text": thinking,
+        })
+        self.assertEqual(saved.status_code, 200)
+        response = self.client.post("/v1/chat/completions", headers=self.headers, json={"model": "mock-reasoner", "messages": [{"role": "user", "content": "hello"}]})
+        self.assertEqual(response.status_code, 200)
+        message = response.json["choices"][0]["message"]
+        self.assertEqual(message["content"], service.AUTO_DEFAULT_TEXT)
+        self.assertEqual(message["reasoning_content"], thinking)
+        self.assertEqual(message["reasoning"], thinking)
+        self.assertGreater(response.json["usage"]["completion_tokens_details"]["reasoning_tokens"], 0)
+        state = self.client.get("/api/state").json
+        self.assertTrue(state["thinking_enabled"])
+        self.assertEqual(state["thinking_text"], thinking)
+        self.assertEqual(state["requests"][0]["thinking"], thinking)
+        self.assertEqual(self.client.post("/api/settings", json={"thinking_enabled": "maybe"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/settings", json={"thinking_text": 123}).status_code, 400)
+
+    def test_thinking_stream_deltas_precede_content(self):
+        thinking = "先思考，再回答。"
+        self.client.post("/api/settings", json={
+            "mode": "auto",
+            "delay_ms": 0,
+            "filler_enabled": False,
+            "thinking_enabled": True,
+            "thinking_text": thinking,
+            "output_speed": 0,
+        })
+        response = self.client.post("/v1/chat/completions", headers=self.headers, json={"model": "mock-reasoner", "stream": True, "messages": [{"role": "user", "content": "hello"}]})
+        self.assertEqual(response.status_code, 200)
+        reasoning = ""
+        content = ""
+        seen_content = False
+        for line in response.get_data(as_text=True).splitlines():
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            delta = json.loads(line[6:])["choices"][0]["delta"]
+            if "reasoning_content" in delta:
+                self.assertFalse(seen_content)
+                self.assertEqual(delta["reasoning_content"], delta["reasoning"])
+                reasoning += delta["reasoning_content"]
+            if "content" in delta:
+                seen_content = True
+                content += delta["content"]
+        self.assertEqual(reasoning, thinking)
+        self.assertEqual(content, service.AUTO_DEFAULT_TEXT)
+
+    def test_thinking_with_tool_calls_and_simulated_followup(self):
+        thinking = "需要先调用工具。"
+        self.client.post("/api/settings", json={
+            "mode": "tool_call",
+            "delay_ms": 0,
+            "thinking_enabled": True,
+            "thinking_text": thinking,
+            "tool_final_text": "工具结果：{tool_result}",
+        })
+        payload = {
+            "model": "mock-reasoner",
+            "messages": [{"role": "user", "content": "查询天气"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        }
+        first = self.client.post("/v1/chat/completions", headers=self.headers, json=payload)
+        message = first.json["choices"][0]["message"]
+        self.assertEqual(first.json["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(message["reasoning_content"], thinking)
+        call = message["tool_calls"][0]
+        streamed = self.client.post("/v1/chat/completions", headers=self.headers, json={**payload, "stream": True})
+        body = streamed.get_data(as_text=True)
+        self.assertIn('"reasoning_content": "需要先调用工具。"', body)
+        self.assertIn('"name": "get_weather"', body)
+        self.assertIn('"finish_reason": "tool_calls"', body)
+        second = self.client.post("/v1/chat/completions", headers=self.headers, json={
+            "model": "mock-reasoner",
+            "messages": [
+                {"role": "user", "content": "查询天气"},
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": call["id"], "content": "晴，25°C"},
+            ],
+        })
+        self.assertIn("晴，25°C", second.json["choices"][0]["message"]["content"])
+        self.assertEqual(second.json["choices"][0]["message"]["reasoning_content"], thinking)
+        simulated = self.client.post("/api/simulate-tool-result", json={"request": payload, "tool_call": call, "tool_result": "晴天"})
+        self.assertEqual(simulated.json["choices"][0]["message"]["reasoning_content"], thinking)
 
 
 if __name__ == "__main__":
