@@ -77,6 +77,15 @@ Android 模拟器访问宿主机服务时，通常使用 `http://10.0.2.2:8000/v
 python -m unittest discover -s tests -v
 ```
 
+## 发布
+
+推送 `v*` 标签（例如 `v1.0.0`）会触发测试并创建或更新 GitHub Release，附带 `.zip`、`.tar.gz` 源码包以及 `SHA256SUMS` 校验文件。带连字符的标签（如 `v1.0.0-beta.1`）会发布为预发布版本。
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
 ## 许可证
 
 本项目采用 MIT 许可证，详情请参阅 [LICENSE](LICENSE)。

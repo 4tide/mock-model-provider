@@ -113,6 +113,15 @@ Run the test suite with:
 python -m unittest discover -s tests -v
 ```
 
+## Releases
+
+Pushing a `v*` tag (for example `v1.0.0`) runs the test suite and creates or updates a GitHub Release containing `.zip` and `.tar.gz` source archives plus `SHA256SUMS`. Tags with a hyphen such as `v1.0.0-beta.1` are published as pre-releases.
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
