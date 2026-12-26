@@ -4,6 +4,7 @@ import time
 import unittest
 
 import app as service
+from filler import generate_filler
 
 
 class MockProviderTests(unittest.TestCase):
@@ -17,6 +18,10 @@ class MockProviderTests(unittest.TestCase):
             service.state["tool_name"] = "get_weather"
             service.state["tool_arguments"] = {"city": "Shanghai", "unit": "celsius"}
             service.state["tool_final_text"] = "Mock final response after tool result: {tool_result}"
+            service.state["filler_enabled"] = False
+            service.state["filler_type"] = "lorem"
+            service.state["filler_length"] = 240
+            service.state["output_speed"] = 0
             service.state["requests"].clear()
             service.state["pending"].clear()
         self.client = service.app.test_client()
@@ -161,6 +166,77 @@ class MockProviderTests(unittest.TestCase):
     def test_invalid_messages_are_rejected(self):
         response = self.client.post("/v1/chat/completions", headers=self.headers, json={"model": "mock-chat", "messages": []})
         self.assertEqual(response.status_code, 400)
+
+    def test_filler_generators_and_settings_validation(self):
+        lorem = generate_filler("lorem", 160)
+        chinese = generate_filler("chinese", 120)
+        self.assertTrue(0 < len(lorem) <= 160)
+        self.assertGreater(len(lorem), 100)
+        self.assertEqual(len(chinese), 120)
+        self.assertTrue(all("\u4e00" <= char <= "\u9fff" or char in "，。！？" for char in chinese))
+        with self.assertRaises(ValueError):
+            generate_filler("unknown", 20)
+        for payload in (
+            {"filler_type": "unknown"},
+            {"filler_length": 0},
+            {"filler_length": 20001},
+            {"output_speed": -1},
+            {"output_speed": 5001},
+            {"filler_enabled": "maybe"},
+        ):
+            self.assertEqual(self.client.post("/api/settings", json=payload).status_code, 400, payload)
+
+    def test_filler_text_is_returned_in_auto_mode(self):
+        saved = self.client.post("/api/settings", json={
+            "mode": "auto",
+            "delay_ms": 0,
+            "filler_enabled": True,
+            "filler_type": "chinese",
+            "filler_length": 80,
+            "output_speed": 0,
+        })
+        self.assertEqual(saved.status_code, 200)
+        response = self.client.post("/v1/chat/completions", headers=self.headers, json={"model": "mock-chat", "messages": [{"role": "user", "content": "hello"}]})
+        self.assertEqual(response.status_code, 200)
+        content = response.json["choices"][0]["message"]["content"]
+        self.assertEqual(len(content), 80)
+        state = self.client.get("/api/state").json
+        self.assertTrue(state["filler_enabled"])
+        self.assertEqual(state["filler_type"], "chinese")
+        self.assertEqual(state["filler_length"], 80)
+        self.assertEqual(state["output_speed"], 0)
+
+    def test_paced_filler_stream_reconstructs_text_and_tracks_status(self):
+        self.client.post("/api/settings", json={
+            "mode": "auto",
+            "delay_ms": 0,
+            "filler_enabled": True,
+            "filler_type": "lorem",
+            "filler_length": 40,
+            "output_speed": 120,
+        })
+        start = time.monotonic()
+        response = self.client.post("/v1/chat/completions", headers=self.headers, json={"model": "mock-chat", "stream": True, "messages": [{"role": "user", "content": "hello"}]}, buffered=False)
+        iterator = iter(response.response)
+        first_frame = next(iterator)
+        self.assertIn(b"chat.completion.chunk", first_frame)
+        with service.app.test_client() as other_client:
+            self.assertEqual(other_client.get("/api/state").json["requests"][0]["status"], "streaming")
+        body = first_frame.decode("utf-8") + b"".join(iterator).decode("utf-8")
+        response.close()
+        elapsed = time.monotonic() - start
+        text = ""
+        frame_count = 0
+        for line in body.splitlines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                payload = json.loads(line[6:])
+                text += payload["choices"][0]["delta"].get("content", "")
+                frame_count += 1
+        self.assertGreater(frame_count, 3)
+        self.assertTrue(text.startswith("Lorem ipsum"))
+        self.assertGreaterEqual(elapsed, 0.15)
+        state = self.client.get("/api/state").json
+        self.assertEqual(state["requests"][0]["status"], "completed")
 
 
 if __name__ == "__main__":

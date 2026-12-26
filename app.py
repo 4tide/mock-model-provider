@@ -13,9 +13,18 @@ from typing import Any
 
 from flask import Flask, Response, jsonify, render_template, request
 
+from filler import generate_filler
+
 
 BASE_DIR = Path(__file__).resolve().parent
 API_KEY = os.environ.get("MOCK_API_KEY", "test-key")
+AUTO_DEFAULT_TEXT = "Mock response: request received. Change the response in the dashboard by switching to manual mode."
+MANUAL_TIMEOUT_SECONDS = 180
+MAX_FILLER_LENGTH = 20000
+MAX_OUTPUT_SPEED = 5000
+FILLER_TYPES = ("lorem", "chinese")
+MODES = ("auto", "manual", "error", "tool_call")
+
 app = Flask(__name__, template_folder=str(BASE_DIR / "templates"), static_folder=str(BASE_DIR / "static"))
 
 lock = threading.RLock()
@@ -27,6 +36,10 @@ state: dict[str, Any] = {
     "tool_name": "get_weather",
     "tool_arguments": {"city": "Shanghai", "unit": "celsius"},
     "tool_final_text": "Mock final response after tool result: {tool_result}",
+    "filler_enabled": False,
+    "filler_type": "lorem",
+    "filler_length": 240,
+    "output_speed": 0,
     "models": [
         {"id": "mock-chat", "object": "model", "created": int(time.time()), "owned_by": "mock-provider"},
         {"id": "mock-reasoner", "object": "model", "created": int(time.time()), "owned_by": "mock-provider"},
@@ -83,6 +96,7 @@ def complete_request(entry: dict[str, Any], text: str) -> dict[str, Any]:
     with lock:
         entry["status"] = "completed"
         entry["response"] = text
+        entry["response_kind"] = "text"
         entry["finished_at"] = now_iso()
     return result
 
@@ -131,19 +145,63 @@ def final_tool_text(messages: list[dict[str, Any]]) -> str:
     return template.replace("{tool_result}", tool_result)
 
 
-def stream_response(entry: dict[str, Any], text: str):
+def sse_event(data: dict[str, Any]) -> str:
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def paced_chunks(text: str, speed: int):
+    """Yield text pieces, optionally paced at ``speed`` characters per second."""
+    if speed <= 0:
+        for start in range(0, len(text), 24):
+            yield text[start:start + 24]
+        if not text:
+            yield ""
+        return
+    if not text:
+        yield ""
+        return
+
+    # Aim for roughly 20-30 updates per second regardless of the chosen speed.
+    chunk_size = max(1, min(128, int(speed * 0.03)))
+    start_time = time.monotonic()
+    sent = 0
+    total = len(text)
+    while sent < total:
+        piece = text[sent:sent + chunk_size]
+        sent += len(piece)
+        yield piece
+        if sent < total:
+            remaining = start_time + sent / speed - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+
+
+def stream_response(entry: dict[str, Any], text: str, speed: int = 0):
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     model = entry["model"]
     first = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
-    yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n"
-    pieces = [text[i:i + 24] for i in range(0, len(text), 24)] or [""]
-    for piece in pieces:
-        chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
-        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-    final = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
-    yield f"data: {json.dumps(final, ensure_ascii=False)}\n\n"
-    yield "data: [DONE]\n\n"
+    try:
+        yield sse_event(first)
+        for piece in paced_chunks(text, speed):
+            chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
+            yield sse_event(chunk)
+        final = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        yield sse_event(final)
+        yield "data: [DONE]\n\n"
+    except GeneratorExit:
+        with lock:
+            if entry.get("status") == "streaming":
+                entry["status"] = "cancelled"
+                entry["error"] = "Client disconnected before the stream finished"
+                entry["finished_at"] = now_iso()
+        raise
+    else:
+        if speed > 0:
+            with lock:
+                if entry.get("status") == "streaming":
+                    entry["status"] = "completed"
+                    entry["finished_at"] = now_iso()
 
 
 def tool_stream_response(entry: dict[str, Any], name: str, arguments: dict[str, Any]):
@@ -151,23 +209,32 @@ def tool_stream_response(entry: dict[str, Any], name: str, arguments: dict[str, 
     created = int(time.time())
     model = entry["model"]
     call_id = f"call_{uuid.uuid4().hex[:16]}"
-    first = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {"name": name, "arguments": ""}}]}, "finish_reason": None}]}
-    yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n"
+    tool_header = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {"name": name, "arguments": ""}}]}, "finish_reason": None}]}
+    yield sse_event(tool_header)
     argument_text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
-    for piece in [argument_text[i:i + 24] for i in range(0, len(argument_text), 24)] or [""]:
+    for start in range(0, len(argument_text), 24):
+        piece = argument_text[start:start + 24]
         chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": piece}}]}, "finish_reason": None}]}
-        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        yield sse_event(chunk)
+    if not argument_text:
+        chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ""}}]}, "finish_reason": None}]}
+        yield sse_event(chunk)
     final = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
-    yield f"data: {json.dumps(final, ensure_ascii=False)}\n\n"
+    yield sse_event(final)
     yield "data: [DONE]\n\n"
 
 
-def as_stream(entry: dict[str, Any], text: str):
+SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+def as_stream(entry: dict[str, Any], text: str, speed: int = 0):
+    paced = speed > 0
     with lock:
-        entry["status"] = "completed"
+        entry["status"] = "streaming" if paced else "completed"
         entry["response"] = text
-        entry["finished_at"] = now_iso()
-    return Response(stream_response(entry, text), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
+        entry["response_kind"] = "text"
+        entry["finished_at"] = None if paced else now_iso()
+    return Response(stream_response(entry, text, speed), mimetype="text/event-stream", headers=SSE_HEADERS)
 
 
 def as_tool_stream(entry: dict[str, Any], name: str, arguments: dict[str, Any]):
@@ -176,7 +243,7 @@ def as_tool_stream(entry: dict[str, Any], name: str, arguments: dict[str, Any]):
         entry["response_kind"] = "tool_call"
         entry["tool_call"] = {"type": "function", "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}
         entry["finished_at"] = now_iso()
-    return Response(tool_stream_response(entry, name, arguments), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return Response(tool_stream_response(entry, name, arguments), mimetype="text/event-stream", headers=SSE_HEADERS)
 
 
 @app.get("/")
@@ -194,7 +261,8 @@ def models():
     if not auth_ok():
         return openai_error("Missing or invalid API key", "authentication_error", "invalid_api_key", 401)
     with lock:
-        return jsonify({"object": "list", "data": list(state["models"])})
+        model_list = list(state["models"])
+    return jsonify({"object": "list", "data": model_list})
 
 
 @app.post("/v1/chat/completions")
@@ -214,12 +282,17 @@ def chat_completions():
         delay_ms = state["delay_ms"]
         failure_status = state["failure_status"]
         failure_message = state["failure_message"]
+        filler_enabled = state["filler_enabled"]
+        filler_type = state["filler_type"]
+        filler_length = state["filler_length"]
+        output_speed = state["output_speed"]
 
-    if mode == "tool_call" and messages[-1].get("role") == "tool":
-        time.sleep(delay_ms / 1000)
+    if mode == "tool_call" and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool":
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000)
         final_text = final_tool_text(messages)
         if payload.get("stream") is True:
-            return as_stream(entry, final_text)
+            return as_stream(entry, final_text, output_speed)
         return jsonify(complete_request(entry, final_text))
 
     if mode == "error":
@@ -230,15 +303,17 @@ def chat_completions():
         return openai_error(failure_message, "server_error", "mock_failure", failure_status)
 
     if mode == "auto":
-        time.sleep(delay_ms / 1000)
-        default_text = "Mock response: request received. Change the response in the dashboard by switching to manual mode."
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000)
+        default_text = generate_filler(filler_type, filler_length) if filler_enabled else AUTO_DEFAULT_TEXT
         if payload.get("stream") is True:
-            return as_stream(entry, default_text)
+            return as_stream(entry, default_text, output_speed)
         result = complete_request(entry, default_text)
         return jsonify(result)
 
     if mode == "tool_call":
-        time.sleep(delay_ms / 1000)
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000)
         name, arguments = requested_tool(payload)
         if payload.get("stream") is True:
             return as_tool_stream(entry, name, arguments)
@@ -248,12 +323,12 @@ def chat_completions():
     with lock:
         state["pending"][entry["id"]] = waiter
     try:
-        outcome = waiter.get(timeout=180)
+        outcome = waiter.get(timeout=MANUAL_TIMEOUT_SECONDS)
     except queue.Empty:
         with lock:
             state["pending"].pop(entry["id"], None)
             entry["status"] = "timed_out"
-            entry["error"] = "No response was dispatched within 180 seconds"
+            entry["error"] = f"No response was dispatched within {MANUAL_TIMEOUT_SECONDS} seconds"
             entry["finished_at"] = now_iso()
         return openai_error("Timed out waiting for a manual response", "server_error", "manual_timeout", 504)
 
@@ -268,19 +343,13 @@ def chat_completions():
             return as_tool_stream(entry, outcome["name"], outcome["arguments"])
         return jsonify(tool_call_for(entry, outcome["name"], outcome["arguments"]))
     if payload.get("stream") is True:
-        return as_stream(entry, outcome["text"])
+        return as_stream(entry, outcome["text"], output_speed)
     return jsonify(complete_request(entry, outcome["text"]))
 
 
 @app.get("/api/state")
 def api_state():
     with lock:
-        requests = list(state["requests"])
-        public_requests = []
-        for row in requests:
-            public = {k: v for k, v in row.items() if k != "payload"}
-            public["payload"] = row["payload"]
-            public_requests.append(public)
         return jsonify({
             "mode": state["mode"],
             "delay_ms": state["delay_ms"],
@@ -289,31 +358,69 @@ def api_state():
             "tool_name": state["tool_name"],
             "tool_arguments": state["tool_arguments"],
             "tool_final_text": state["tool_final_text"],
+            "filler_enabled": state["filler_enabled"],
+            "filler_type": state["filler_type"],
+            "filler_length": state["filler_length"],
+            "output_speed": state["output_speed"],
             "models": list(state["models"]),
-            "requests": public_requests,
+            "requests": [dict(row) for row in state["requests"]],
             "pending_count": len(state["pending"]),
         })
 
 
+def _parse_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "on"}:
+            return True
+        if lowered in {"false", "0", "no", "off"}:
+            return False
+    return None
+
+
 @app.post("/api/settings")
 def api_settings():
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        return jsonify({"error": "settings body must be a JSON object"}), 400
+
+    with lock:
+        current = {
+            "mode": state["mode"],
+            "delay_ms": state["delay_ms"],
+            "failure_status": state["failure_status"],
+            "failure_message": state["failure_message"],
+            "tool_name": state["tool_name"],
+            "tool_arguments": state["tool_arguments"],
+            "tool_final_text": state["tool_final_text"],
+            "filler_enabled": state["filler_enabled"],
+            "filler_type": state["filler_type"],
+            "filler_length": state["filler_length"],
+            "output_speed": state["output_speed"],
+        }
+
     mode = payload.get("mode")
-    if mode is not None and mode not in {"auto", "manual", "error", "tool_call"}:
+    if mode is not None and mode not in MODES:
         return jsonify({"error": "mode must be auto, manual, error, or tool_call"}), 400
     try:
-        delay_ms = int(payload.get("delay_ms", state["delay_ms"]))
-        failure_status = int(payload.get("failure_status", state["failure_status"]))
+        delay_ms = int(payload.get("delay_ms", current["delay_ms"]))
+        failure_status = int(payload.get("failure_status", current["failure_status"]))
     except (ValueError, TypeError):
         return jsonify({"error": "delay_ms and failure_status must be integers"}), 400
     if not 0 <= delay_ms <= 30000:
         return jsonify({"error": "delay_ms must be between 0 and 30000"}), 400
     if not 400 <= failure_status <= 599:
         return jsonify({"error": "failure_status must be between 400 and 599"}), 400
-    tool_name = str(payload.get("tool_name", state["tool_name"])).strip()
+    tool_name = str(payload.get("tool_name", current["tool_name"])).strip()
     if not tool_name or not tool_name.replace("_", "").replace("-", "").isalnum():
         return jsonify({"error": "tool_name must contain only letters, numbers, _ or -"}), 400
-    raw_arguments = payload.get("tool_arguments", state["tool_arguments"])
+    raw_arguments = payload.get("tool_arguments", current["tool_arguments"])
     if isinstance(raw_arguments, str):
         try:
             raw_arguments = json.loads(raw_arguments)
@@ -321,6 +428,26 @@ def api_settings():
             return jsonify({"error": "tool_arguments must be valid JSON"}), 400
     if not isinstance(raw_arguments, dict):
         return jsonify({"error": "tool_arguments must be a JSON object"}), 400
+
+    filler_enabled = current["filler_enabled"]
+    if "filler_enabled" in payload:
+        parsed = _parse_bool(payload["filler_enabled"])
+        if parsed is None:
+            return jsonify({"error": "filler_enabled must be a boolean"}), 400
+        filler_enabled = parsed
+    filler_type = payload.get("filler_type", current["filler_type"])
+    if filler_type not in FILLER_TYPES:
+        return jsonify({"error": "filler_type must be lorem or chinese"}), 400
+    try:
+        filler_length = int(payload.get("filler_length", current["filler_length"]))
+        output_speed = int(payload.get("output_speed", current["output_speed"]))
+    except (ValueError, TypeError):
+        return jsonify({"error": "filler_length and output_speed must be integers"}), 400
+    if not 1 <= filler_length <= MAX_FILLER_LENGTH:
+        return jsonify({"error": f"filler_length must be between 1 and {MAX_FILLER_LENGTH}"}), 400
+    if not 0 <= output_speed <= MAX_OUTPUT_SPEED:
+        return jsonify({"error": f"output_speed must be between 0 and {MAX_OUTPUT_SPEED} characters per second"}), 400
+
     with lock:
         if mode is not None:
             state["mode"] = mode
@@ -332,7 +459,20 @@ def api_settings():
         state["tool_arguments"] = raw_arguments
         if "tool_final_text" in payload:
             state["tool_final_text"] = str(payload["tool_final_text"])[:1000]
-        return jsonify({"ok": True, "mode": state["mode"], "delay_ms": state["delay_ms"], "tool_name": state["tool_name"]})
+        state["filler_enabled"] = filler_enabled
+        state["filler_type"] = filler_type
+        state["filler_length"] = filler_length
+        state["output_speed"] = output_speed
+        return jsonify({
+            "ok": True,
+            "mode": state["mode"],
+            "delay_ms": state["delay_ms"],
+            "tool_name": state["tool_name"],
+            "filler_enabled": state["filler_enabled"],
+            "filler_type": state["filler_type"],
+            "filler_length": state["filler_length"],
+            "output_speed": state["output_speed"],
+        })
 
 
 @app.post("/api/requests/<request_id>/respond")

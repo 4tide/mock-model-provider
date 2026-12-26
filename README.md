@@ -9,6 +9,7 @@ An independent OpenAI-compatible mock model API for local application integratio
 - OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` endpoints.
 - Non-streaming responses and simulated Server-Sent Events (`stream: true`).
 - Automatic, manual, fixed-error, and tool-call response modes.
+- Optional filler-text output (Lorem Ipsum or Chinese random filler) with configurable length and streaming output speed.
 - Standard OpenAI `tool_calls`, including streaming tool calls and follow-up responses after a tool result.
 - Request queue with full message inspection and response controls.
 - Light and dark dashboard themes.
@@ -55,12 +56,20 @@ Then use the computer's LAN IP address. Only expose the service on a network you
 
 ## Dashboard Modes
 
-- **Automatic response**: waits for the configured delay and returns a default response.
+- **Automatic response**: waits for the configured delay and returns a default response. When filler text is enabled, it instead returns generated Lorem Ipsum or Chinese random filler text.
 - **Manual response**: keeps the API request open until a response, tool call, or error is dispatched from the dashboard. Requests time out after 180 seconds.
 - **Fixed error**: returns the configured HTTP status code and error message for every new request.
 - **Tool call**: returns a function call with the configured function name and JSON arguments. If the client sends a follow-up message with `role: "tool"`, the service returns the configured final text with the tool result inserted.
 
 When a request declares `tools`, tool-call mode uses the first function name declared by the client and the arguments configured in the dashboard. If no tools are declared, it uses the configured function name.
+
+## Filler Text and Output Speed
+
+In the dashboard, enable **Placeholder text** and choose **Lorem Ipsum** or **Chinese random filler**. Set the approximate output length (characters). This affects responses in automatic mode; the default response text is unchanged while the option is off.
+
+**Streaming output speed** controls SSE pacing in characters per second for text responses (automatic, manual, and tool follow-up text). `0` means unlimited and preserves the original immediate chunking. While a paced stream is in progress, the request card shows a streaming status, then switches to completed (or cancelled if the client disconnects).
+
+The same settings are available through `POST /api/settings` using `filler_enabled` (boolean), `filler_type` (`lorem` or `chinese`), `filler_length` (1-20000), and `output_speed` (0-5000 characters per second).
 
 Each request in the queue can be opened to inspect the full conversation, model tool calls, arguments, and client-declared tools. The dashboard can also copy a `role: "tool"` message or simulate a tool result for the next turn. These actions only construct and send mock API messages; they do not operate Android devices or modify workspace files.
 
