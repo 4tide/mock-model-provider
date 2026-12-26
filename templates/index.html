@@ -8,40 +8,190 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="brand-mark">M</span><div><strong>Mock Provider</strong><small data-i18n="brand.subtitle">模型服务测试台</small></div></div>
-    <div class="top-meta"><span class="live-dot"></span><span data-i18n="service.online">服务运行中</span><code>127.0.0.1:8000</code><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-label="中文">中文</button><button type="button" data-language="en" aria-label="English">EN</button></div><button class="icon-button" id="theme-toggle" title="切换深色模式" aria-label="切换深色模式">☾</button><button class="icon-button" title="刷新数据" aria-label="刷新数据" onclick="refreshState()">↻</button></div>
+    <div class="brand">
+      <span class="brand-mark">M</span>
+      <div><strong>Mock Provider</strong><small data-i18n="brand.subtitle">模型服务测试台</small></div>
+    </div>
+    <div class="top-meta">
+      <span class="service-state"><span class="live-dot"></span><span data-i18n="service.online">服务运行中</span></span>
+      <span class="top-divider" aria-hidden="true"></span>
+      <div class="language-switch" role="group" aria-label="界面语言">
+        <button type="button" data-language="zh" aria-label="中文">中文</button>
+        <button type="button" data-language="en" aria-label="English">EN</button>
+      </div>
+      <button class="icon-button" id="theme-toggle" type="button" title="切换深色模式" aria-label="切换深色模式">☾</button>
+      <button class="icon-button" type="button" title="刷新数据" aria-label="刷新数据" onclick="refreshState()">↻</button>
+    </div>
   </header>
+
   <main>
-    <section class="endpoint-row">
-      <div><span class="eyebrow">OPENAI-COMPATIBLE API</span><h1 data-i18n="console.title">测试服务控制台</h1><p data-i18n="console.description">把客户端 Base URL 指向本服务，然后在这里观察请求并控制模型回复。</p></div>
-      <div class="endpoint-box"><span>Base URL</span><code id="base-url">http://127.0.0.1:8000/v1</code><button class="text-button" onclick="copyBaseUrl()" data-i18n="common.copy">复制</button></div>
-    </section>
-    <section class="summary-grid">
-      <div class="metric"><span data-i18n="summary.service">服务状态</span><strong><i class="status-light"></i><span data-i18n="service.available">在线</span></strong><small data-i18n="summary.waiting">等待客户端请求</small></div>
-      <div class="metric"><span data-i18n="summary.pending">待处理请求</span><strong id="pending-count">0</strong><small data-i18n="summary.pending-help">手动模式下等待你下发</small></div>
-      <div class="metric"><span data-i18n="summary.requests">请求记录</span><strong id="request-count">0</strong><small data-i18n="summary.requests-help">最多保留最近 100 条</small></div>
-      <div class="metric"><span>API Key</span><strong class="key-value">test-key</strong><small data-i18n="summary.key-help">客户端填写任意兼容 Bearer Key</small></div>
-    </section>
-    <section class="control-layout">
-      <div class="settings-panel">
-        <div class="section-heading"><div><span class="eyebrow">RESPONSE BEHAVIOR</span><h2 data-i18n="settings.title">服务行为</h2></div><span class="saved-indicator" id="save-state" data-i18n="settings.synced">已同步</span></div>
-        <div class="field-block"><label for="mode-control" data-i18n="settings.mode">响应模式</label><div class="segmented" id="mode-control"><button data-mode="auto" data-i18n="mode.auto">自动回复</button><button data-mode="manual" data-i18n="mode.manual">手动下发</button><button data-mode="tool_call" data-i18n="mode.tool">工具调用</button><button data-mode="error" data-i18n="mode.error">固定错误</button></div><p class="field-help" id="mode-help">收到请求后返回默认模拟回复。</p></div>
-        <div class="field-block"><label for="delay"><span data-i18n="settings.delay">自动回复延迟</span><span id="delay-label">300 ms</span></label><input id="delay" type="range" min="0" max="10000" step="100" value="300"><div class="range-labels"><span data-i18n="settings.instant">即时</span><span data-i18n="settings.ten-seconds">10 秒</span></div></div>
-        <div class="field-block"><label for="failure-status" data-i18n="settings.mock-error">模拟错误</label><div class="inline-fields"><select id="failure-status"><option>400</option><option>401</option><option>429</option><option selected>503</option><option>504</option><option>500</option></select><input id="failure-message" value="Simulated provider error" aria-label="错误消息" data-i18n-attr="aria-label:settings.error-message"></div></div>
-        <div class="field-block"><label for="tool-name" data-i18n="settings.tool-params">工具调用参数</label><input class="tool-input" id="tool-name" value="get_weather" aria-label="工具名称" placeholder="工具名称" data-i18n-attr="aria-label:settings.tool-name;placeholder:settings.tool-name"><textarea class="tool-input tool-json" id="tool-arguments" aria-label="工具参数">{"city":"Shanghai","unit":"celsius"}</textarea><input class="tool-input" id="tool-final-text" value="Mock final response after tool result: {tool_result}" aria-label="工具结果后的回复" placeholder="工具结果后的回复模板" data-i18n-attr="aria-label:settings.final-template;placeholder:settings.final-template"><p class="field-help"><span data-i18n="settings.tool-help-before">工具调用模式会返回</span> <code>tool_calls</code><span data-i18n="settings.tool-help-after">；{tool_result} 会替换为客户端回传的工具结果。</span></p></div>
-        <div class="field-block"><label data-i18n="settings.models">可用模型</label><div class="model-row"><span class="model-glyph">AI</span><div><strong>mock-chat</strong><small data-i18n="model.chat">通用对话模型</small></div><span class="model-status" data-i18n="model.available">可用</span></div><div class="model-row"><span class="model-glyph alt">R</span><div><strong>mock-reasoner</strong><small data-i18n="model.reasoner">推理模型</small></div><span class="model-status" data-i18n="model.available">可用</span></div></div>
-        <div class="settings-actions"><button class="primary-button" id="save-settings" data-i18n="settings.save">保存设置</button><button class="plain-button" id="clear-requests" data-i18n="requests.clear">清空记录</button></div>
+    <section class="overview">
+      <div class="overview-copy">
+        <span class="eyebrow">OPENAI-COMPATIBLE API</span>
+        <h1 data-i18n="console.title">测试服务控制台</h1>
+        <p data-i18n="console.description">把客户端 Base URL 指向本服务，然后在这里观察请求并控制模型回复。</p>
       </div>
-      <div class="requests-panel">
-        <div class="section-heading request-heading"><div><span class="eyebrow">LIVE TRAFFIC</span><h2 data-i18n="requests.title">请求队列</h2></div><div class="filter-tabs"><button class="active" data-filter="all" data-i18n="requests.all">全部</button><button data-filter="pending"><span data-i18n="requests.pending">待处理</span> <b id="pending-tab-count">0</b></button></div></div>
-        <div class="request-list" id="request-list"><div class="empty-state"><div class="empty-icon">⇄</div><strong data-i18n="requests.empty-title">还没有收到请求</strong><p data-i18n="requests.empty-description">从你的客户端发送一次模型请求后，它会出现在这里。</p></div></div>
+      <div class="connect-card">
+        <div class="connect-row">
+          <span class="connect-label">Base URL</span>
+          <code class="connect-value" id="base-url">http://127.0.0.1:8000/v1</code>
+          <button class="plain-button compact" type="button" onclick="copyBaseUrl()" data-i18n="common.copy">复制</button>
+        </div>
+        <div class="connect-row connect-params">
+          <span class="connect-label">API Key</span>
+          <code>test-key</code>
+          <span class="connect-label" data-i18n="settings.models">可用模型</span>
+          <code>mock-chat</code>
+          <code>mock-reasoner</code>
+          <button class="text-button push-right" type="button" onclick="copyCurl()" data-i18n="connection.copy-command">复制测试命令</button>
+        </div>
       </div>
     </section>
-    <section class="connection-strip"><div class="connection-icon">⌘</div><div><strong data-i18n="connection.title">客户端连接参数</strong><span><span data-i18n="connection.description">模型名称可使用</span> <code>mock-chat</code> <span data-i18n="connection.or">或</span> <code>mock-reasoner</code><span data-i18n="connection.key">，API Key 使用</span> <code>test-key</code><span>。</span></span></div><button class="plain-button" onclick="copyCurl()" data-i18n="connection.copy-command">复制测试命令</button></section>
+
+    <section class="status-strip" aria-label="Service overview">
+      <div class="stat-pill">
+        <span class="stat-label" data-i18n="summary.mode">当前模式</span>
+        <strong id="active-mode">自动回复</strong>
+      </div>
+      <div class="stat-pill">
+        <span class="stat-label" data-i18n="summary.pending">待处理请求</span>
+        <strong id="pending-count">0</strong>
+      </div>
+      <div class="stat-pill">
+        <span class="stat-label" data-i18n="summary.requests">请求记录</span>
+        <strong id="request-count">0</strong>
+      </div>
+    </section>
+
+    <section class="workspace">
+      <aside class="settings-panel">
+        <div class="panel-heading">
+          <div><span class="eyebrow">RESPONSE BEHAVIOR</span><h2 data-i18n="settings.title">服务行为</h2></div>
+          <span class="saved-indicator" id="save-state" data-i18n="settings.synced">已同步</span>
+        </div>
+
+        <div class="settings-body">
+          <div class="field-block mode-block">
+            <label id="mode-label" data-i18n="settings.mode">响应模式</label>
+            <div class="segmented mode-segmented" id="mode-control" role="group" aria-labelledby="mode-label">
+              <button type="button" data-mode="auto" data-i18n="mode.auto">自动回复</button>
+              <button type="button" data-mode="manual" data-i18n="mode.manual">手动下发</button>
+              <button type="button" data-mode="tool_call" data-i18n="mode.tool">工具调用</button>
+              <button type="button" data-mode="error" data-i18n="mode.error">固定错误</button>
+            </div>
+            <p class="field-help" id="mode-help">收到请求后返回默认模拟回复。</p>
+          </div>
+
+          <div class="mode-section" data-modes="manual" hidden>
+            <div class="mode-tip"><span class="mode-tip-icon" aria-hidden="true">✎</span><p data-i18n="settings.manual-tip">手动模式下，新请求会进入右侧队列并暂停等待，直到你编辑并下发回复、工具调用或错误。</p></div>
+          </div>
+
+          <div class="mode-section" data-modes="auto">
+            <div class="field-block">
+              <label for="delay"><span data-i18n="settings.delay">自动回复延迟</span><span class="value-badge" id="delay-label">300 ms</span></label>
+              <input id="delay" type="range" min="0" max="10000" step="100" value="300">
+              <div class="range-labels"><span data-i18n="settings.instant">即时</span><span data-i18n="settings.ten-seconds">10 秒</span></div>
+            </div>
+            <div class="field-block">
+              <label data-i18n="settings.filler">无意义假文</label>
+              <div class="filler-config">
+                <label class="check-row" for="filler-enabled"><input type="checkbox" id="filler-enabled"><span data-i18n="settings.filler-enable">自动回复时输出假文</span></label>
+                <div class="sub-config" id="filler-options" hidden>
+                  <select id="filler-type" class="tool-input" aria-label="假文类型" data-i18n-attr="aria-label:settings.filler-type">
+                    <option value="lorem" data-i18n="filler.lorem">Lorem Ipsum（拉丁假文）</option>
+                    <option value="chinese" data-i18n="filler.chinese">中文乱数假文</option>
+                  </select>
+                  <div class="sub-label"><span data-i18n="settings.filler-length">假文长度</span><span id="filler-length-label">240 字符</span></div>
+                  <input id="filler-length" type="range" min="20" max="20000" step="20" value="240" aria-label="假文长度" data-i18n-attr="aria-label:settings.filler-length">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mode-section" data-modes="tool_call" hidden>
+            <div class="field-block">
+              <label data-i18n="settings.tool-params">工具调用参数</label>
+              <input class="tool-input" id="tool-name" value="get_weather" aria-label="工具名称" placeholder="工具名称" data-i18n-attr="aria-label:settings.tool-name;placeholder:settings.tool-name">
+              <textarea class="tool-input tool-json" id="tool-arguments" rows="3" aria-label="工具参数">{"city":"Shanghai","unit":"celsius"}</textarea>
+              <input class="tool-input" id="tool-final-text" value="Mock final response after tool result: {tool_result}" aria-label="工具结果后的回复" placeholder="工具结果后的回复模板" data-i18n-attr="aria-label:settings.final-template;placeholder:settings.final-template">
+              <p class="field-help"><span data-i18n="settings.tool-help-before">工具调用模式会返回</span> <code>tool_calls</code><span data-i18n="settings.tool-help-after">；{tool_result} 会替换为客户端回传的工具结果。</span></p>
+            </div>
+          </div>
+
+          <div class="mode-section" data-modes="error" hidden>
+            <div class="field-block">
+              <label for="failure-status" data-i18n="settings.mock-error">模拟错误</label>
+              <div class="inline-fields">
+                <select id="failure-status">
+                  <option>400</option><option>401</option><option>429</option><option selected>503</option><option>504</option><option>500</option>
+                </select>
+                <input id="failure-message" value="Simulated provider error" aria-label="错误消息" data-i18n-attr="aria-label:settings.error-message">
+              </div>
+            </div>
+          </div>
+
+          <div class="field-block">
+            <label for="output-speed" data-i18n="settings.output-speed">流式输出速度</label>
+            <div class="output-speed-row">
+              <input id="output-speed" type="range" min="0" max="5000" step="5" value="0" aria-label="流式输出速度" data-i18n-attr="aria-label:settings.output-speed">
+              <span class="value-badge" id="output-speed-label">不限速</span>
+            </div>
+            <div class="range-labels"><span data-i18n="settings.unlimited">不限速</span><span data-i18n="settings.speed-max">5000 字符/秒</span></div>
+            <p class="field-help" data-i18n="settings.output-help">流式响应按该速度逐段发送，0 表示不限速；思考内容同样受此速度影响。</p>
+          </div>
+
+          <div class="field-block">
+            <label data-i18n="settings.thinking">思考过程</label>
+            <div class="filler-config">
+              <label class="check-row" for="thinking-enabled"><input type="checkbox" id="thinking-enabled"><span data-i18n="settings.thinking-enable">在回复中输出思考内容（reasoning_content）</span></label>
+              <div class="sub-config" id="thinking-options" hidden>
+                <textarea id="thinking-text" class="tool-input tool-json" rows="3" aria-label="思考文本" placeholder="输入要作为思考过程返回的文本…" data-i18n-attr="aria-label:settings.thinking-text;placeholder:settings.thinking-placeholder">Let me think through the request step by step.
+1. Understand the user's intent.
+2. Draft a concise mock answer.</textarea>
+              </div>
+            </div>
+            <p class="field-help" data-i18n="settings.thinking-help">开启后，非流式响应会在 message.reasoning_content / reasoning 中返回思考文本；流式响应会先发送思考增量，再发送正文。流式输出速度同样作用于思考内容。</p>
+          </div>
+        </div>
+
+        <div class="settings-actions">
+          <span class="save-hint" data-i18n="settings.save-hint">Ctrl / ⌘ + S 快速保存</span>
+          <button class="primary-button" id="save-settings" type="button" data-i18n="settings.save">保存设置</button>
+        </div>
+      </aside>
+
+      <section class="requests-panel">
+        <div class="panel-heading request-heading">
+          <div class="request-title"><span class="eyebrow">LIVE TRAFFIC</span><h2 data-i18n="requests.title">请求队列</h2></div>
+          <div class="request-tools">
+            <div class="search-box">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input id="request-search" type="search" autocomplete="off" placeholder="搜索请求、模型或 ID…" aria-label="搜索请求" data-i18n-attr="placeholder:requests.search-placeholder;aria-label:requests.search-placeholder">
+            </div>
+            <div class="filter-tabs" role="group">
+              <button type="button" class="active" data-filter="all" data-i18n="requests.all">全部</button>
+              <button type="button" data-filter="pending"><span data-i18n="requests.pending">待处理</span> <b id="pending-tab-count">0</b></button>
+            </div>
+            <button class="plain-button compact" id="clear-requests" type="button" data-i18n="requests.clear">清空记录</button>
+          </div>
+        </div>
+        <div class="request-list" id="request-list">
+          <div class="empty-state">
+            <div class="empty-icon">⇄</div>
+            <strong data-i18n="requests.empty-title">还没有收到请求</strong>
+            <p data-i18n="requests.empty-description">从你的客户端发送一次模型请求后，它会出现在这里。</p>
+          </div>
+        </div>
+      </section>
+    </section>
   </main>
+
   <div class="conversation-overlay" id="conversation-overlay" aria-hidden="true">
     <section class="conversation-panel" role="dialog" aria-modal="true" aria-labelledby="conversation-title">
-      <header class="conversation-header"><div><span class="eyebrow">REQUEST INSPECTOR</span><h2 id="conversation-title" data-i18n="detail.title">请求详情</h2></div><button class="icon-button" title="关闭详情" aria-label="关闭详情" onclick="closeConversation()" data-i18n-attr="title:detail.close;aria-label:detail.close">×</button></header>
+      <header class="conversation-header">
+        <div><span class="eyebrow">REQUEST INSPECTOR</span><h2 id="conversation-title" data-i18n="detail.title">请求详情</h2></div>
+        <button class="icon-button" type="button" title="关闭详情" aria-label="关闭详情" onclick="closeConversation()" data-i18n-attr="title:detail.close;aria-label:detail.close">×</button>
+      </header>
       <div class="conversation-body" id="conversation-content"></div>
     </section>
   </div>

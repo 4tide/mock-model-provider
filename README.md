@@ -91,6 +91,8 @@ Each request in the queue can be opened to inspect the full conversation, model 
 
 The theme button in the top-right corner switches between light and dark mode. The selection is stored in the current browser.
 
+The settings panel only shows fields relevant to the selected response mode (delay and filler for automatic mode, tool parameters for tool-call mode, error settings for fixed-error mode), while output speed and reasoning stay visible in every mode. The request queue includes text search and an all/pending filter; press `Ctrl+S` (or `⌘S`) to save settings, and `Esc` to close the request inspector. The dashboard uses local system fonts and does not require external network requests to load.
+
 ## Configuration
 
 The following environment variables override the defaults:
