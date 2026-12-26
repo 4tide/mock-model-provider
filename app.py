@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import queue
@@ -28,6 +30,11 @@ FILLER_TYPES = ("lorem", "chinese")
 MODES = ("auto", "manual", "error", "tool_call")
 
 app = Flask(__name__, template_folder=str(BASE_DIR / "templates"), static_folder=str(BASE_DIR / "static"))
+# Compact, unsorted JSON with raw UTF-8 is smaller and faster to produce than
+# Flask's sorted/escaped defaults, which matters for repeated /api/state polls.
+app.json.ensure_ascii = False
+app.json.sort_keys = False
+app.json.compact = True
 
 lock = threading.RLock()
 state: dict[str, Any] = {
@@ -51,6 +58,10 @@ state: dict[str, Any] = {
     "requests": deque(maxlen=100),
     "pending": {},
 }
+# Cache the serialized dashboard state while nothing visible has changed. The
+# fingerprint covers all mutable fields and per-request status fields so direct
+# test/state edits also invalidate the cache.
+_state_cache: dict[str, Any] = {"fingerprint": None, "body": None, "etag": None}
 
 
 def now_iso() -> str:
@@ -421,27 +432,78 @@ def chat_completions():
     return jsonify(complete_request(entry, outcome["text"], thinking))
 
 
+def _state_fingerprint_locked() -> tuple[Any, ...]:
+    tool_arguments = json.dumps(state["tool_arguments"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return (
+        state["mode"],
+        state["delay_ms"],
+        state["failure_status"],
+        state["failure_message"],
+        state["tool_name"],
+        tool_arguments,
+        state["tool_final_text"],
+        state["filler_enabled"],
+        state["filler_type"],
+        state["filler_length"],
+        state["output_speed"],
+        state["thinking_enabled"],
+        state["thinking_text"],
+        len(state["models"]),
+        len(state["pending"]),
+        tuple(
+            (
+                row["id"],
+                row.get("status"),
+                row.get("response_kind"),
+                row.get("finished_at"),
+                len(row.get("response") or ""),
+                len(row.get("thinking") or ""),
+                row.get("error"),
+            )
+            for row in state["requests"]
+        ),
+    )
+
+
 @app.get("/api/state")
 def api_state():
     with lock:
-        return jsonify({
-            "mode": state["mode"],
-            "delay_ms": state["delay_ms"],
-            "failure_status": state["failure_status"],
-            "failure_message": state["failure_message"],
-            "tool_name": state["tool_name"],
-            "tool_arguments": state["tool_arguments"],
-            "tool_final_text": state["tool_final_text"],
-            "filler_enabled": state["filler_enabled"],
-            "filler_type": state["filler_type"],
-            "filler_length": state["filler_length"],
-            "output_speed": state["output_speed"],
-            "thinking_enabled": state["thinking_enabled"],
-            "thinking_text": state["thinking_text"],
-            "models": list(state["models"]),
-            "requests": [dict(row) for row in state["requests"]],
-            "pending_count": len(state["pending"]),
-        })
+        fingerprint = _state_fingerprint_locked()
+        if _state_cache["fingerprint"] == fingerprint:
+            body = _state_cache["body"]
+            etag = _state_cache["etag"]
+        else:
+            body = None
+            etag = None
+            payload = {
+                "mode": state["mode"],
+                "delay_ms": state["delay_ms"],
+                "failure_status": state["failure_status"],
+                "failure_message": state["failure_message"],
+                "tool_name": state["tool_name"],
+                "tool_arguments": state["tool_arguments"],
+                "tool_final_text": state["tool_final_text"],
+                "filler_enabled": state["filler_enabled"],
+                "filler_type": state["filler_type"],
+                "filler_length": state["filler_length"],
+                "output_speed": state["output_speed"],
+                "thinking_enabled": state["thinking_enabled"],
+                "thinking_text": state["thinking_text"],
+                "models": list(state["models"]),
+                "requests": [dict(row) for row in state["requests"]],
+                "pending_count": len(state["pending"]),
+            }
+    if body is None:
+        body = app.json.dumps(payload)
+        etag = hashlib.blake2s(body.encode("utf-8"), digest_size=16).hexdigest()
+        with lock:
+            _state_cache["fingerprint"] = fingerprint
+            _state_cache["body"] = body
+            _state_cache["etag"] = etag
+    response = Response(body, mimetype="application/json")
+    response.set_etag(etag)
+    response.headers["Cache-Control"] = "no-cache"
+    return response.make_conditional(request)
 
 
 def _parse_bool(value: Any) -> bool | None:
@@ -658,6 +720,32 @@ def api_clear_requests():
     with lock:
         state["requests"].clear()
     return jsonify({"ok": True})
+
+
+@app.after_request
+def compress_response(response: Response) -> Response:
+    """Gzip sizeable, non-streaming responses for clients that accept it."""
+    if response.mimetype == "text/event-stream" or response.is_streamed or response.direct_passthrough:
+        return response
+    if not 200 <= response.status_code < 300 or response.status_code == 204:
+        return response
+    if "gzip" not in request.headers.get("Accept-Encoding", "").lower():
+        return response
+    if response.headers.get("Content-Encoding"):
+        return response
+    if response.content_length is not None and response.content_length < 512:
+        return response
+    data = response.get_data()
+    if len(data) < 512:
+        return response
+    compressed = gzip.compress(data, compresslevel=5)
+    if len(compressed) >= len(data):
+        return response
+    response.set_data(compressed)
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = str(len(compressed))
+    response.headers.add("Vary", "Accept-Encoding")
+    return response
 
 
 if __name__ == "__main__":

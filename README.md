@@ -15,6 +15,7 @@ An independent OpenAI-compatible mock model API for local application integratio
 - Request queue with full message inspection and response controls.
 - Light and dark dashboard themes.
 - Configurable response delay, API key, failure status, tool name, and tool arguments.
+- Efficient dashboard polling: cached `/api/state` responses with ETag/304 support and gzip compression.
 
 ## Quick Start
 
@@ -83,6 +84,8 @@ Enable **Reasoning** in the dashboard and edit the thinking text to simulate a r
 - The configured **Streaming output speed** also paces reasoning chunks, and the dashboard displays reasoning in the request card and detail view.
 
 The corresponding `POST /api/settings` fields are `thinking_enabled` (boolean) and `thinking_text` (string, up to 8000 characters). Reasoning is off by default.
+
+Performance notes: compact UTF-8 JSON is used for API responses, `/api/state` caches its serialized snapshot and supports `ETag`/`If-None-Match` (304 when unchanged), and large non-streaming responses are gzip-compressed when the client accepts it. Streaming generators pace chunks against a monotonic clock so total duration stays accurate even when individual writes are slow.
 
 Each request in the queue can be opened to inspect the full conversation, model tool calls, arguments, and client-declared tools. The dashboard can also copy a `role: "tool"` message or simulate a tool result for the next turn. These actions only construct and send mock API messages; they do not operate Android devices or modify workspace files.
 

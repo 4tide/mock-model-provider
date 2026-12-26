@@ -1,3 +1,4 @@
+import gzip
 import json
 import threading
 import time
@@ -239,6 +240,20 @@ class MockProviderTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.15)
         state = self.client.get("/api/state").json
         self.assertEqual(state["requests"][0]["status"], "completed")
+
+    def test_state_endpoint_cache_etag_and_gzip(self):
+        first = self.client.get("/api/state")
+        self.assertEqual(first.status_code, 200)
+        etag = first.headers["ETag"]
+        cached = self.client.get("/api/state", headers={"If-None-Match": etag})
+        self.assertEqual(cached.status_code, 304)
+        self.client.post("/api/settings", json={"delay_ms": 10})
+        changed = self.client.get("/api/state", headers={"If-None-Match": etag})
+        self.assertEqual(changed.status_code, 200)
+        self.assertNotEqual(changed.headers["ETag"], etag)
+        compressed = self.client.get("/api/state", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(compressed.headers.get("Content-Encoding"), "gzip")
+        self.assertEqual(json.loads(gzip.decompress(compressed.data))["delay_ms"], 10)
 
     def test_thinking_content_in_non_stream_and_state(self):
         thinking = "第一步：理解问题。\n第二步：给出回复。"
